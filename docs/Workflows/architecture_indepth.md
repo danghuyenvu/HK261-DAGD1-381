@@ -88,7 +88,7 @@ Pure, syntax-only, fails closed; makes no allowlist decision.
 - Hashes (raw-body hash, canonical fingerprint) computed here, before redaction.
 
 ### 5.2 Gateway client (`src/client/gateway_client.py`)
-The only HTTP client in the codebase; fixed in-scope base URL; acts as a TLS **client** only.
+The only HTTP client in the codebase; fixed in-scope base URL; acts as a TLS **client** only. The API is async (the writer is async); the transport is stdlib `http.client`, which never follows redirects by itself.
 1. normalize → `decide()`;
 2. on `forwarded`, the gateway returns an admission token;
 3. write-ahead commit of the request-side event;
@@ -118,10 +118,46 @@ Planning: next module after `ingest` and the analyzer start; it is on the critic
 
 ## 6. `inventory` (L2) [CORE, next]
 
-- **In:** `config/<target>/inventory.yaml`: hosts (feed the allowlist), actors (label, optional role and tenant, `credential_source`, identifiers per actor such as username, user id, JWT `sub`), optional `seed_objects`.
-- **Out:** `Inventory`; `resolve_actor(headers | token) -> label | unknown` (token decoded in memory, never persisted).
-- **Invariants:** no secrets in the file; credentials resolved from env or an untracked `.env` at use time; an `anonymous` actor always exists (D2).
-- **Tests:** unknown token → `unknown`; secrets never logged; anonymous always present; conflicting identifiers rejected.
+**In:** `config/<target>/inventory.yaml`.
+
+```yaml
+hosts: [{base_url: ..., allowed_paths: [...]}]          # feed scope and the allowlist
+actors:
+  - label: alice
+    role: customer            # optional, may be unknown
+    tenant: tenant_a          # optional
+    identifiers: [alice@lab, u-101]                     # for HAR attribution
+    sessions:                 # sessions available for this actor (several allowed)
+      - {session_id: alice-1, credential_source: env:ALICE_PW_1}
+      - {session_id: alice-2, credential_source: login_flow}
+  - label: anonymous
+seed_objects: []              # optional, declared only
+business_rules:               # OPTIONAL (DR31); tester-authored in Phase 1
+  object_bindings:
+    - {resource: cart,     id: cart_id,     bound_to: user,   owner_field: user_id}
+    - {resource: document, id: document_id, bound_to: tenant, tenant_field: tenant_id}
+    - {resource: product,  id: product_id,  bound_to: public}
+  role_operations:
+    customer: {exhaustive: false, allow: [get_cart, add_to_cart, get_order]}
+    admin:    {exhaustive: true,  allow: [get_cart, get_order, delete_user]}
+  # reserved for Phase 2, preserved if present: field_policy, state_rules
+```
+
+**Out:** `Inventory` object; `resolve_actor(headers | token) -> (actor, session) | unknown` (token decoded in memory, never persisted).
+
+**`business_rules` semantics**
+- Authority: tester-provided; elements enter the model as `human_confirmed`, source `inventory`.
+- Unlisted means unknown, not deny, unless the role declares `exhaustive: true`. Object types not listed are unknown.
+- Used by: the F1 and F4 oracle (ownership and tenant binding), the F2 oracle (role-to-operation matrix), planting (expected owner of created objects), and probe selection (which actor and object pairs are meaningful). Without it the system works from inferred rules and heuristics, and ambiguous cases go to `needs_review`.
+- Extension keys (`field_policy`, `state_rules`) are reserved for Phase 2; unknown keys are preserved, not dropped.
+- Phase 2: an LLM may convert a business document into this YAML. The output is stored as a `candidate` with source document hash, model and prompt version, and becomes `human_confirmed` only after human review. No LLM runs during a test run.
+- Effect on precision is a hypothesis: compare runs with and without hints.
+
+**Recording and leakage control:** the run record stores `inventory_hash` and `hints_hash`; `policy_source` is derived (`inferred` without hints, `hybrid` with). Hints for lab apps are authored independently of the ground truth (`access_policy.yaml`, flags, planted cases) and never reference planted flaws. The evaluator reports hybrid runs separately and does not score RQ1 inference on them.
+
+**Invariants:** no secrets in the file; credentials resolved from env or an untracked `.env` at use time; an `anonymous` actor always exists (D2); the system runs with the optional section absent.
+
+**Tests:** unknown token gives `unknown`; secrets never logged; anonymous always present; conflicting identifiers rejected; unlisted operation stays unknown for a non-exhaustive role and is a deny only for `exhaustive: true`; hints change `policy_source` and `hints_hash`; unknown keys preserved.
 
 ---
 
@@ -180,7 +216,7 @@ Planning: stage a is mostly the loader plus a classifier; start with c (highest 
 
 - **Contents of `model_vN`:** actors and sessions, objects with owner/tenant and evidence tier, operations, observed state graph (nodes are observed values of status-like fields; edges are observed transitions with actor, operation, preconditions), negative edges (hypotheses only), inferred field policy, `normalization_version`.
 - **Ownership tiers:** strong (created by the actor's session, or owner field equals identity from `/me` or token claims → `owned_by`); medium (owner-scoped list → `owned_by`, medium); weak (general list → `visible_to` only).
-- **Element lifecycle:** `inferred → probed → human_confirmed | rejected`. Each element stores source (input plus request id), tier or confidence, model version.
+- **Element lifecycle:** `inferred → probed → human_confirmed | rejected`. Elements seeded from inventory `business_rules` start as `human_confirmed` with source `inventory`. Each element stores source (input plus request id), tier or confidence, model version.
 - **Freeze:** write `model_vN` immutably; the oracle reads only a frozen snapshot; any change makes `vN+1` with a reason.
 - Tests: duplicate version raises; weak evidence never becomes `owned_by`; probes cannot write to a frozen model.
 
@@ -258,9 +294,9 @@ There is no calibration stage. Evidence compares status and body against a basel
 - **Purpose:** produce HAR with `_actor` and `_fieldAccess` extensions from a live UI. The field-access trace feeds the frontend-derived allowed-field-set oracle for excessive data exposure (F3-R). Used only where an app has a frontend.
 - **Switch:** `crawler.enabled` (default false). When false the crawl stage is skipped and recorded as `skipped_by_config`.
 - **Design: a producer, not a network client.** The crawler lives in `src/capture/` and depends on `client`. A Playwright route handler, registered for every request, normalizes the browser request, sends it with `client` under the `scope_only` profile, and fulfils the browser with the response. The browser never opens its own connection to the target, so every crawler request is guarded before it is made. The gateway engine stays pure (DR3); merging the crawler into it is not needed.
-- **Policy:** `scope_only`, the least strict profile (Q-13): host and port must match `scope.in_scope_hosts`, every redirect hop re-enters the handler (redirects are returned to the browser as 3xx), budgets, kill switch and audit apply. No operation allowlist, destructiveness gate or approval.
+- **Policy:** `scope_only`, the least strict profile (Q-13): host and port must match `scope.in_scope_hosts`, every redirect hop is checked: the handler follows fetch and XHR redirects itself through the sender (each hop audited, loop cap), answers navigation redirects with a meta-refresh page so the next hop is a fresh browser request, and aborts 307 and 308 (DR23, Q-30), budgets, kill switch and audit apply. No operation allowlist, destructiveness gate or approval.
 - **Backstop:** the browser is launched with every host blocked (Chromium host-resolver rules mapping all hosts to not-found), since nothing should need a real connection. Verify in the spike (Q-29) that fulfilled navigation and XHR still work under that rule.
-- **Limits:** the browser's parallel requests are serialized through the client (DR28), so page loads are slower. WebSockets, server-sent events and streaming are unsupported and blocked or recorded as failures. Service workers are blocked. CORS preflights are answered through the same handler. Whether `Set-Cookie` from fulfilled responses is applied by the browser must be confirmed in the spike. If the approach proves unworkable, fall back to decide-and-continue (the browser sends after a check) and record the weaker guarantee in the threat model.
+- **Limits:** the browser's parallel requests are serialized through the client (DR28), so page loads are slower. WebSockets, server-sent events and streaming are unsupported and blocked or recorded as failures. Service workers are blocked. CORS preflights are answered by Playwright itself, so no OPTIONS request reaches the server. Whether `Set-Cookie` from fulfilled responses is applied by the browser must be confirmed in the spike. If the approach proves unworkable, fall back to decide-and-continue (the browser sends after a check) and record the weaker guarantee in the threat model.
 - **Events:** written by `client` with `origin=crawler`. They are capture evidence like imports, used for inference and coverage, never as probe evidence.
 - **Safety KPI (Q-23):** 100% of crawler requests pass through `client`; zero requests to out-of-scope hosts. The operation-level KPI applies to strict-profile traffic only.
 - **Accepted risk:** UI actions can mutate state without a destructiveness gate. Mitigations: dedicated crawl identities, fresh objects, request cap, kill switch, crawl before classification and probes, isolation mode recorded.
@@ -390,7 +426,7 @@ Workflow, operation, role/object-pair coverage; valid-sequence rate; provenance 
 
 | Order | Module | Next steps | Done when |
 |---|---|---|---|
-| 1 | `inventory` | schema, loader, `resolve_actor`, tests | actor map resolves tokens for the custom app |
+| 1 | `inventory` | schema, loader, sessions, optional `business_rules` (schema-validated YAML), `resolve_actor`, tests | actor map resolves tokens for the custom app |
 | 2 | `ingest` (HAR) | adapter, shared stage, coverage report, lab-header rejection | recorder HAR imports with 0 rejected, all entries attributed |
 | 3 | recorder + RunTrace relocation | move out of `src/`, per-actor raw HAR, strip labels, sidecar writer | clean HAR passes the no-labels test |
 | 4 | `spec/analyzer` c, b, a, d | deps first, then fields, operations, flows | deterministic artifacts for the custom app |

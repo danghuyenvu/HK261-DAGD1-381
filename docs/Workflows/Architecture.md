@@ -14,7 +14,7 @@ Status values: **done** · **scaffold** (stub exists) · **next** · **later** �
 **Inputs (the only three).**
 1. OpenAPI specification(s)
 2. Passive HTTP traffic captures (HAR)
-3. Inventory data, where available (hosts, actors, credential sources)
+3. Inventory data, where available (hosts, actors and their sessions, credential sources, and optional business-logic hints)
 
 Everything else (ownership, roles, state rules, dependencies, field sensitivity) is inferred or discovered by the system and carried as `inferred` until probed or confirmed by a human.
 
@@ -71,16 +71,16 @@ Dependencies point downward only. Stages communicate through the store and run-f
 | 3 | `spec/loader` | OpenAPI → normalized operations | 1 | CORE | done |
 | 4 | `allowlist` | generate per-target allowlist | 3 | CORE | done |
 | 5 | `gateway` | pure policy engine: `decide()` | 1, 4 | CORE | done (fail-closed) |
-| 6 | `proxy/normalizer` | raw request → canonical `GatewayRequest` + hashes | 1 | CORE | scaffold |
+| 6 | `proxy/normalizer` | raw request → canonical `GatewayRequest` + hashes | 1 | CORE | done |
 | 7 | `client` + `egress_guard` | only HTTP client of the system (admission, write-ahead, response commit) plus a process-level runtime guard that denies any other socket or subprocess | 2, 5, 6 | CORE | next |
-| 8 | `inventory` | actors, hosts, credential sources, token→actor map | 1 | CORE | next |
+| 8 | `inventory` | actors, sessions, hosts, credential sources, token→actor map, optional business-logic hints | 1 | CORE | done (DR31 delta pending) |
 | 9 | `ingest` | HAR → events `origin=import` (Burp and other formats deferred) | 2, 6, 8 | CORE | next |
 | 10 | `spec/analyzer` | operation classes, field classes, dependency graph, observed flows and on-demand prefix chains | 3, 9 | CORE | next |
-| 11 | `model` | RSO, evidence tiers, observed state graph, freeze/versioning | 2, 10 | CORE | later |
-| 12 | `planting` | objects with known owner via flows and HAR templates | 7, 10, 11 | CORE | later |
-| 13 | `inference` | GET-first, footprints (object GET + collection endpoint), normalized hashing + flat path diff, destructiveness tags | 7, 12 | CORE | later |
-| 14 | `probes` | F1–F5 template mutation; each probe captures its own owner baseline | 11, 13 | CORE | later |
-| 15 | `oracle` | differential / property-policy / state-invariant verdicts | 11, 14 | CORE | later |
+| 11 | `model` | RSO, evidence tiers, observed state graph, freeze/versioning | 2, 10 | CORE | stretch |
+| 12 | `planting` | objects with known owner via flows and HAR templates | 7, 10, 11 | CORE | stretch |
+| 13 | `inference` | GET-first, footprints (object GET + collection endpoint), normalized hashing + flat path diff, destructiveness tags | 7, 12 | CORE | after cut line |
+| 14 | `probes` | F1–F5 template mutation; each probe captures its own owner baseline | 11, 13 | CORE | minimum: baseline generators only; full templates after cut line |
+| 15 | `oracle` | differential / property-policy / state-invariant verdicts | 11, 14 | CORE | after cut line |
 | 16 | `pipeline` | stage registry, runner, run lifecycle | all | CORE | thin first |
 | 17 | `control` | file-based review queue and kill-switch control file (no web UI in Phase 1) | 2, 5 | CORE | later |
 | 18 | `restoration` | opaque per-app state-restoration trigger | 7 | OPTIONAL | not built; config key reserved (DR11) |
@@ -145,7 +145,7 @@ Build order: 8 → 9 → 10 → 7 → L2 → 11 → 12 → 13 → 14 → 15 → 
 |---|---|---|
 | `GatewayRequest`, `Verdict` | normalizer, `decide()` | `client`, store |
 | `Event` (request side) + `EventResponse` (response side) | `client`, `ingest` | oracle, coverage, export |
-| `Inventory` | `inventory` | `ingest`, `client`, `planting` |
+| `Inventory` | `inventory` | `ingest`, `client`, `planting`, `model` |
 | `operations`, `fields`, `deps`, `flows` | `spec/analyzer` | `model`, `planting`, `probes` |
 | `model_vN` (immutable) | `model` | `oracle`, `probes` |
 | `Finding` | `oracle` | report, review queue, evaluator |
